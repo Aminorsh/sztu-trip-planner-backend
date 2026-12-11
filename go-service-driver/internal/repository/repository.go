@@ -43,6 +43,13 @@ type AmapPoiCacheRepository interface {
 	UpdateFields(ctx context.Context, cacheID uint64, updates map[string]any) error
 }
 
+// PlaceCacheRepository 是 place 搜索结果的 Redis(L1)缓存访问接口。
+// 把 *redis.Client 收在接口之后,保持 service 不直接依赖 redis client。
+type PlaceCacheRepository interface {
+	Get(ctx context.Context, key string) (*PlaceCacheEntry, error)
+	Set(ctx context.Context, key string, entry *PlaceCacheEntry, ttl time.Duration) error
+}
+
 type RouteRepository interface {
 	Create(ctx context.Context, route *model.TripRoute) error
 	FindByID(ctx context.Context, id uint64) (*model.TripRoute, error)

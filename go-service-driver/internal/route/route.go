@@ -23,6 +23,7 @@ func InitRoute(db *gorm.DB) *gin.Engine {
 	userRepo := repository.NewUserRepository(db)
 	placeRepo := repository.NewPlaceRepository(db)
 	amapCacheRepo := repository.NewAmapPoiCacheRepository(db)
+	placeCacheRepo := repository.NewPlaceCacheRepository(database.RedisClient)
 	routeRepo := repository.NewRouteRepository(db)
 	tripRepo := repository.NewTripRepository(db)
 	assistantRepo := repository.NewAssistantRepository(database.RedisClient)
@@ -36,9 +37,9 @@ func InitRoute(db *gorm.DB) *gin.Engine {
 	placeService := service.NewPlaceService(
 		config.GetAmapAPIKey(),
 		config.GetAmapAPIURL(),
-		database.RedisClient,
 		placeRepo,
 		amapCacheRepo,
+		placeCacheRepo,
 		assistantService,
 	)
 	routeService := service.NewRouteService(

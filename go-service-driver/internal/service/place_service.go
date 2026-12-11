@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sort"
@@ -18,32 +19,58 @@ import (
 	"github.com/Aminorsh/sztu-trip-planner-backend/internal/errors"
 	"github.com/Aminorsh/sztu-trip-planner-backend/internal/model"
 	"github.com/Aminorsh/sztu-trip-planner-backend/internal/repository"
-	"github.com/go-redis/redis/v8"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
+
+const (
+	// Redis L1 缓存基准 TTL 与抖动幅度
+	redisCacheTTL    = 5 * time.Minute
+	redisCacheJitter = 60 * time.Second
+	// DB L2 缓存基准 TTL 与抖动幅度
+	dbCacheTTL    = 24 * time.Hour
+	dbCacheJitter = 30 * time.Minute
+	// 缓存穿透防护:空结果使用独立的短 TTL,和正常数据的 TTL 区分开
+	emptyCacheTTL    = 2 * time.Minute
+	emptyCacheJitter = 30 * time.Second
+)
+
+// jitterTTL 在基准 TTL 上叠加 [-jitter, +jitter) 的随机抖动,打散 key 的过期时间点,
+// 防止大量缓存同一时刻集体失效(缓存雪崩)。jitter<=0 时直接返回基准值。
+// math/rand/v2 顶层函数并发安全,无需加锁或显式播种。
+func jitterTTL(base, jitter time.Duration) time.Duration {
+	if jitter <= 0 {
+		return base
+	}
+	delta := time.Duration(rand.Int64N(int64(2*jitter))) - jitter
+	return base + delta
+}
 
 type PlaceService struct {
 	amapAPIKey       string
 	amapAPIURL       string
-	redisClient      *redis.Client
 	placeRepo        repository.PlaceRepository
 	amapCacheRepo    repository.AmapPoiCacheRepository
+	placeCacheRepo   repository.PlaceCacheRepository
 	assistantService *AssistantService
+	// loadGroup 用 singleflight 按 cacheKey 合并并发回源,防止热点 key 过期瞬间的缓存击穿。
+	// 必须是单例(随 PlaceService 生命周期),不能每次请求 new;service 始终以指针使用,不会拷贝。
+	loadGroup singleflight.Group
 }
 
 func NewPlaceService(
 	amapAPIKey, amapAPIURL string,
-	redisClient *redis.Client,
 	placeRepo repository.PlaceRepository,
 	amapCacheRepo repository.AmapPoiCacheRepository,
+	placeCacheRepo repository.PlaceCacheRepository,
 	assistantService *AssistantService,
 ) *PlaceService {
 	return &PlaceService{
 		amapAPIKey:       amapAPIKey,
 		amapAPIURL:       amapAPIURL,
-		redisClient:      redisClient,
 		placeRepo:        placeRepo,
 		amapCacheRepo:    amapCacheRepo,
+		placeCacheRepo:   placeCacheRepo,
 		assistantService: assistantService,
 	}
 }
@@ -52,48 +79,17 @@ func (s *PlaceService) SearchPlaces(ctx context.Context, req *dto.PlaceSearchReq
 	// 缓存key只基于keyword，不包含筛选和排序条件
 	cacheKey := s.buildCacheKey(req.Keyword)
 
-	var places []dto.PlaceResponse
-	var total int
-
-	// Layer 1: Check Redis cache (5 minutes)
-	cacheData, err := s.getFromRedis(cacheKey)
-	if err == nil && cacheData != nil {
-		places = cacheData.Places
-		total = cacheData.Total
-	} else {
-		// Layer 2: Check database cache (24 hours)
-		dbCacheData, err := s.getFromDBCache(ctx, cacheKey)
-		if err == nil && dbCacheData != nil {
-			places = dbCacheData.Places
-			total = dbCacheData.Total
-			// 保存到Redis缓存
-			go s.saveToRedis(cacheKey, dbCacheData, 5*time.Minute)
-		} else {
-			// Layer 3: Call Amap API
-			amapResponse, err := s.callAmapAPI(req)
-			if err != nil {
-				return nil, err
-			}
-
-			places, total, err = s.parseAndSavePlaces(ctx, amapResponse)
-			if err != nil {
-				return nil, err
-			}
-
-			// 缓存原始未筛选的数据
-			originalResponse := &dto.PlaceSearchResponse{
-				Places: places,
-				Total:  total,
-			}
-
-			// Save to DB cache
-			go s.saveToDBCache(ctx, cacheKey, req, amapResponse, 24*time.Hour)
-
-			// Save to Redis cache
-			go s.saveToRedis(cacheKey, originalResponse, 5*time.Minute)
-		}
+	// 取原始(未筛选/未排序)结果:L1 Redis → singleflight(L2 DB → L3 高德回源)
+	places, total, err := s.loadPlaces(ctx, cacheKey, req)
+	if err != nil {
+		return nil, err
 	}
 
+	// 以下为 per-request 后处理,必须在 singleflight 之外。
+	// 注意:loadPlaces 的结果可能被 singleflight 的多个等待者共享(同一底层 slice),
+	// 而 filterOutCustomPlaces 一定会拷贝出新的 slice,因此后续 sortPlaces 的原地排序
+	// 作用在每请求独立的副本上,不会影响共享数据。
+	//
 	// 过滤掉用户自定义地点（只在搜索结果中显示高德API的地点）
 	places = s.filterOutCustomPlaces(places)
 	total = len(places)
@@ -113,6 +109,118 @@ func (s *PlaceService) SearchPlaces(ctx context.Context, req *dto.PlaceSearchReq
 		Places: places,
 		Total:  total,
 	}, nil
+}
+
+// loadResult 是 singleflight 回源逻辑的返回值。多个等待同一 key 的请求会共享同一份,
+// 因此调用方应将其中的 slice 视为只读(见 SearchPlaces 后处理说明)。
+type loadResult struct {
+	Places []dto.PlaceResponse
+	Total  int
+}
+
+// loadPlaces 取出某个 keyword 的原始(未做 per-request 筛选/排序)搜索结果。
+// L1 Redis 命中直接返回、不进 singleflight,避免热点 key 把所有读请求串行化;
+// 只有 L1 miss 才进 singleflight 合并回源(防击穿)。
+func (s *PlaceService) loadPlaces(ctx context.Context, cacheKey string, req *dto.PlaceSearchRequest) ([]dto.PlaceResponse, int, error) {
+	// Layer 1: Redis(带抖动 TTL)。Redis 故障/损坏一律降级为 miss,继续回源。
+	if entry, err := s.placeCacheRepo.Get(ctx, cacheKey); err == nil && entry != nil {
+		if places, total, ok := decodeCacheEntry(entry); ok {
+			return places, total, nil
+		}
+	}
+
+	// Layer 2 + 3:singleflight 按 key 合并并发,同一 key 同时只放一个请求去打高德,
+	// 其余请求等待并共享同一结果。回源逻辑收敛在 loadFromSource,作用域不含 L1 与后处理。
+	v, err, _ := s.loadGroup.Do(cacheKey, func() (any, error) {
+		return s.loadFromSource(ctx, cacheKey, req)
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	res := v.(*loadResult)
+	return res.Places, res.Total, nil
+}
+
+// loadFromSource 是被 singleflight 包住的回源逻辑:double-check Redis → L2 DB → L3 高德。
+// 同一 key 同一时刻只有 leader 会真正执行,其余并发请求共享其返回值。
+func (s *PlaceService) loadFromSource(ctx context.Context, cacheKey string, req *dto.PlaceSearchRequest) (*loadResult, error) {
+	// double-check:可能上一个 flight 刚把结果写进 Redis,这里直接命中,避免重复回源。
+	if entry, err := s.placeCacheRepo.Get(ctx, cacheKey); err == nil && entry != nil {
+		if places, total, ok := decodeCacheEntry(entry); ok {
+			return &loadResult{Places: places, Total: total}, nil
+		}
+	}
+
+	// Layer 2: DB 缓存(24 小时)
+	if dbResp, err := s.getFromDBCache(ctx, cacheKey); err == nil && dbResp != nil {
+		// 回填 Redis(真实数据,带抖动 TTL),让后续请求走 L1 快路。
+		s.cacheRealResult(ctx, cacheKey, dbResp)
+		return &loadResult{Places: dbResp.Places, Total: dbResp.Total}, nil
+	}
+
+	// Layer 3: 回源高德
+	amapResponse, err := s.callAmapAPI(req)
+	if err != nil {
+		// callAmapAPI 已返回 *AppError;瞬时错误(配额/网络/key 错)不缓存,允许下次重试。
+		return nil, err
+	}
+
+	places, total, err := s.parseAndSavePlaces(ctx, amapResponse)
+	if err != nil {
+		return nil, errors.NewInternalServerError(err)
+	}
+
+	// 缓存穿透防护:高德查无结果时写入空值标记(独立短 TTL,且仅写 Redis、不写 DB,
+	// 避免空值占用 DB 的 24 小时正常 TTL)。
+	if len(places) == 0 {
+		s.cacheEmptyResult(ctx, cacheKey)
+		return &loadResult{Places: []dto.PlaceResponse{}, Total: 0}, nil
+	}
+
+	// 真实数据:在 flight 内同步写穿 DB(24h 抖动)+ Redis(5min 抖动)。
+	// 同步写保证等待中的/紧随其后的请求能立刻命中,避免 back-to-back 再次回源;
+	// 也避开了原先 `go ...(ctx)` 在请求结束后 ctx 被取消导致写入失败的隐患。
+	originalResponse := &dto.PlaceSearchResponse{Places: places, Total: total}
+	if err := s.saveToDBCache(ctx, cacheKey, req, amapResponse, jitterTTL(dbCacheTTL, dbCacheJitter)); err != nil {
+		fmt.Printf("[place cache] save to DB cache failed: %v\n", err)
+	}
+	s.cacheRealResult(ctx, cacheKey, originalResponse)
+
+	return &loadResult{Places: places, Total: total}, nil
+}
+
+// decodeCacheEntry 把缓存信封解码为结果。
+// ok=false 表示信封损坏(应当作 miss 回源);Empty 标记则返回空结果且 ok=true。
+func decodeCacheEntry(entry *repository.PlaceCacheEntry) (places []dto.PlaceResponse, total int, ok bool) {
+	if entry.Empty {
+		return []dto.PlaceResponse{}, 0, true
+	}
+	var resp dto.PlaceSearchResponse
+	if err := json.Unmarshal(entry.Payload, &resp); err != nil {
+		return nil, 0, false
+	}
+	return resp.Places, resp.Total, true
+}
+
+// cacheRealResult 把真实搜索结果写入 Redis(best-effort,失败仅记录日志,不影响主请求)。
+func (s *PlaceService) cacheRealResult(ctx context.Context, cacheKey string, resp *dto.PlaceSearchResponse) {
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		fmt.Printf("[place cache] marshal result failed: %v\n", err)
+		return
+	}
+	entry := &repository.PlaceCacheEntry{Payload: payload}
+	if err := s.placeCacheRepo.Set(ctx, cacheKey, entry, jitterTTL(redisCacheTTL, redisCacheJitter)); err != nil {
+		fmt.Printf("[place cache] set Redis cache failed: %v\n", err)
+	}
+}
+
+// cacheEmptyResult 写入空值标记(缓存穿透防护,短 TTL,best-effort)。
+func (s *PlaceService) cacheEmptyResult(ctx context.Context, cacheKey string) {
+	entry := &repository.PlaceCacheEntry{Empty: true}
+	if err := s.placeCacheRepo.Set(ctx, cacheKey, entry, jitterTTL(emptyCacheTTL, emptyCacheJitter)); err != nil {
+		fmt.Printf("[place cache] set empty marker failed: %v\n", err)
+	}
 }
 
 func (s *PlaceService) callAmapAPI(req *dto.PlaceSearchRequest) (*dto.AmapSearchResponse, error) {
@@ -435,37 +543,6 @@ func (s *PlaceService) mapAmapTypeToCategory(amapType string) model.PlaceCategor
 func (s *PlaceService) buildCacheKey(keyword string) string {
 	hash := md5.Sum([]byte(keyword))
 	return fmt.Sprintf("place_search:%x", hash)
-}
-
-func (s *PlaceService) getFromRedis(key string) (*dto.PlaceSearchResponse, error) {
-	ctx := context.Background()
-	val, err := s.redisClient.Get(ctx, key).Result()
-	if err != nil {
-		if err == redis.Nil {
-			return nil, nil // Cache miss is not an error
-		}
-		return nil, err
-	}
-
-	var resp dto.PlaceSearchResponse
-	if err := json.Unmarshal([]byte(val), &resp); err != nil {
-		return nil, err
-	}
-
-	return &resp, nil
-}
-
-func (s *PlaceService) saveToRedis(key string, resp *dto.PlaceSearchResponse, expiration time.Duration) error {
-	ctx := context.Background()
-	data, err := json.Marshal(resp)
-	if err != nil {
-		return err
-	}
-
-	if err := s.redisClient.Set(ctx, key, data, expiration).Err(); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (s *PlaceService) getFromDBCache(ctx context.Context, cacheKey string) (*dto.PlaceSearchResponse, error) {
